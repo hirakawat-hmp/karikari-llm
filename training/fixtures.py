@@ -15,7 +15,7 @@ m.schedule=schedule; m.eval()
 ids=torch.randint(2,200,(1,20))
 state=m.state_dict()
 fx={}
-for mode,mats,emb in [('f32','f32','f32'),('q8','q8','q8'),('t2','t2','q8')]:
+for mode,mats,emb in [('f32','f32','f32'),('q8','q8','q8'),('t2','t2','q8'),('q4','q4','q4')]:
     mm=meguru.Meguru(cfg); mm.load_state_dict(state); mm.schedule=schedule; mm.eval()
     quant.apply(mm, 'none' if mode=='f32' else f'{mats},{emb}')
     with torch.no_grad(): lg=mm(ids)[0]

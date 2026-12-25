@@ -51,3 +51,8 @@ fn q8_matches_reference() {
 fn t2_matches_reference() {
     check("t2", 2e-2);
 }
+
+#[test]
+fn q4_matches_reference() {
+    check("q4", 2e-2);
+}

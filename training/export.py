@@ -6,6 +6,12 @@ from safetensors.torch import load_file
 def q8(w):  # per-row absmax int8
     s=w.abs().amax(1).clamp_min(1e-12)/127
     return torch.round(w/s[:,None]).clamp(-127,127).to(torch.int8), s
+def q4(w):  # per-row absmax, -7..7
+    s=w.abs().amax(1).clamp_min(1e-12)/7
+    return torch.round(w/s[:,None]).clamp(-7,7).to(torch.int8), s
+def pack_q4(q):  # cols % 64 == 0. Byte j of each 32-byte group holds col j (low nibble) and j+32 (high) as q+8
+    r,c=q.shape; u=(q+8).to(torch.uint8).view(r,c//64,2,32)
+    return (u[:,:,0]|(u[:,:,1]<<4)).reshape(r,c//2).numpy().tobytes()
 def tern(w):  # per-row absmean ternary
     s=w.abs().mean(1).clamp_min(1e-12)
     return torch.round(w/s[:,None]).clamp(-1,1).to(torch.int8), s
@@ -30,6 +36,8 @@ def matrix(w, kind):
     if kind=='f32': return ('f32',w.shape,w.numpy().astype('<f4').tobytes())
     if kind=='q8':
         q,s=q8(w); return ('q8',w.shape,q.numpy().tobytes()+s.numpy().astype('<f4').tobytes())
+    if kind=='q4':
+        q,s=q4(w); return ('q4',w.shape,pack_q4(q)+s.numpy().astype('<f4').tobytes())
     if kind=='t2':
         q,s=tern(w); return ('t2',w.shape,pack_t2(q)+s.numpy().astype('<f4').tobytes())
     raise ValueError(kind)

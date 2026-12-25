@@ -120,6 +120,12 @@ impl Model {
                     }
                     Mat::T2 { rows, cols, w: b[..rows * cols / 4].to_vec(), scale: f32s(&b[rows * cols / 4..]) }
                 }
+                "q4" => {
+                    if cols % 64 != 0 {
+                        return err(format!("{name}: 4-bit columns must be a multiple of 64"));
+                    }
+                    Mat::Q4 { rows, cols, w: b[..rows * cols / 2].to_vec(), scale: f32s(&b[rows * cols / 2..]) }
+                }
                 other => return err(format!("{name}: unknown dtype {other}")),
             })
         };

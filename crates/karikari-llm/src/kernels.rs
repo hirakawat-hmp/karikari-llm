@@ -11,17 +11,20 @@ pub enum Mat {
     /// Ternary weights packed 4 to a byte as `w + 1`. In each group of 64 columns, byte `j` holds
     /// columns `j`, `j + 16`, `j + 32` and `j + 48` in bits 0, 2, 4 and 6.
     T2 { rows: usize, cols: usize, w: Vec<u8>, scale: Vec<f32> },
+    /// 4-bit weights from -7 to 7, stored as `w + 8`. In each group of 64 columns, byte `j` holds
+    /// column `j` in its low half and column `j + 32` in its high half.
+    Q4 { rows: usize, cols: usize, w: Vec<u8>, scale: Vec<f32> },
 }
 
 impl Mat {
     pub fn rows(&self) -> usize {
         match self {
-            Mat::F32 { rows, .. } | Mat::Q8 { rows, .. } | Mat::T2 { rows, .. } => *rows,
+            Mat::F32 { rows, .. } | Mat::Q8 { rows, .. } | Mat::T2 { rows, .. } | Mat::Q4 { rows, .. } => *rows,
         }
     }
     pub fn cols(&self) -> usize {
         match self {
-            Mat::F32 { cols, .. } | Mat::Q8 { cols, .. } | Mat::T2 { cols, .. } => *cols,
+            Mat::F32 { cols, .. } | Mat::Q8 { cols, .. } | Mat::T2 { cols, .. } | Mat::Q4 { cols, .. } => *cols,
         }
     }
 
@@ -41,6 +44,15 @@ impl Mat {
                         for k in 0..4 {
                             out[g * 64 + k * 16 + j] = (((b >> (2 * k)) & 3) as f32 - 1.0) * scale[r];
                         }
+                    }
+                }
+            }
+            Mat::Q4 { cols, w, scale, .. } => {
+                let packed = &w[r * cols / 2..(r + 1) * cols / 2];
+                for (g, chunk) in packed.chunks_exact(32).enumerate() {
+                    for (j, &b) in chunk.iter().enumerate() {
+                        out[g * 64 + j] = ((b & 15) as f32 - 8.0) * scale[r];
+                        out[g * 64 + 32 + j] = ((b >> 4) as f32 - 8.0) * scale[r];
                     }
                 }
             }
@@ -67,6 +79,10 @@ impl Mat {
             Mat::T2 { w, scale, .. } => {
                 act.quantize(x, cols, false);
                 t2_matmul(w, scale, rows, cols, act, out);
+            }
+            Mat::Q4 { w, scale, .. } => {
+                act.quantize(x, cols, false);
+                q4_matmul(w, scale, rows, cols, act, out);
             }
         }
     }
@@ -162,6 +178,29 @@ fn t2_matmul(w: &[u8], scale: &[f32], rows: usize, cols: usize, act: &Act, out: 
                 }
             }
             s -= act.sum[i];
+            out[i * rows + r] = s as f32 * scale[r] * act.scale[i];
+        }
+    }
+}
+
+fn q4_matmul(w: &[u8], scale: &[f32], rows: usize, cols: usize, act: &Act, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::has_vnni512() {
+        unsafe { x86::q4_matmul_vnni512(w, scale, rows, cols, act, out) };
+        return;
+    }
+    let t = act.scale.len();
+    let bpr = cols / 2;
+    for i in 0..t {
+        let xq = &act.q[i * cols..(i + 1) * cols];
+        for r in 0..rows {
+            let mut s = 0i32;
+            for (g, chunk) in w[r * bpr..(r + 1) * bpr].chunks_exact(32).enumerate() {
+                for (j, &b) in chunk.iter().enumerate() {
+                    s += (b & 15) as i32 * xq[g * 64 + j] as i32 + (b >> 4) as i32 * xq[g * 64 + 32 + j] as i32;
+                }
+            }
+            s -= 8 * act.sum[i];
             out[i * rows + r] = s as f32 * scale[r] * act.scale[i];
         }
     }
@@ -267,6 +306,54 @@ mod x86 {
                 }
                 for k in 0..nr {
                     let s = hsum(acc[k]) - act.sum[i];
+                    out[i * rows + r + k] = s as f32 * scale[r + k] * act.scale[i];
+                }
+            }
+            r += nr;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub unsafe fn q4_matmul_vnni512(
+        w: &[u8],
+        scale: &[f32],
+        rows: usize,
+        cols: usize,
+        act: &Act,
+        out: &mut [f32],
+    ) {
+        let t = act.scale.len();
+        let bpr = cols / 2;
+        let wp = w.as_ptr();
+        let shifts = _mm512_set_epi64(
+            0x0004_0004_0004_0004,
+            0x0004_0004_0004_0004,
+            0x0004_0004_0004_0004,
+            0x0004_0004_0004_0004,
+            0,
+            0,
+            0,
+            0,
+        );
+        let mask = _mm512_set1_epi8(15);
+        let mut r = 0;
+        while r < rows {
+            let nr = (rows - r).min(4);
+            for i in 0..t {
+                let xp = unsafe { act.q.as_ptr().add(i * cols) };
+                let mut acc = [_mm512_setzero_si512(); 4];
+                let mut c = 0;
+                while c < cols {
+                    let xv = unsafe { _mm512_loadu_si512(xp.add(c) as *const _) };
+                    for k in 0..nr {
+                        let b = unsafe { _mm256_loadu_si256(wp.add((r + k) * bpr + c / 2) as *const _) };
+                        let wv = _mm512_and_si512(_mm512_srlv_epi16(_mm512_broadcast_i64x4(b), shifts), mask);
+                        acc[k] = _mm512_dpbusd_epi32(acc[k], wv, xv);
+                    }
+                    c += 64;
+                }
+                for k in 0..nr {
+                    let s = hsum(acc[k]) - 8 * act.sum[i];
                     out[i * rows + r + k] = s as f32 * scale[r + k] * act.scale[i];
                 }
             }
