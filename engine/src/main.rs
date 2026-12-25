@@ -179,6 +179,23 @@ fn bench(meguru: &str, b: usize, t: usize, sloops: usize, steps: usize) -> Resul
     let splan = mk(&|bd| { student.record_forward(bd); student.record_backward(bd, &teacher.logits, &losses, &grads, &csr, nu); adam.record(bd, &student.w, &grads); });
     let tt = time("teacher fwd", &tplan, &mut None);
     let ts = time("student fwd+bwd+adamw", &splan, &mut Some(&mut adam));
+    for (name, plan) in [("teacher", &tplan), ("student", &splan)] {
+        if let Some(prof) = plan.profile(&gpu) {
+            let mut agg: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+            let total: f64 = prof.iter().map(|x| x.1).sum();
+            for (tag, s) in prof {
+                let e = agg.entry(tag).or_default();
+                e.0 += s;
+                e.1 += 1;
+            }
+            let mut v: Vec<_> = agg.into_iter().collect();
+            v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+            println!("profile {name}: sum of dispatches {total:.4}s");
+            for (tag, (s, c)) in v.iter().take(25) {
+                println!("  {:6.1}% {:8.3}ms x{c:<4} {tag}", 100.0 * s / total, 1e3 * s);
+            }
+        }
+    }
     let loss: f32 = gpu.read(&losses).iter().sum::<f32>() / b as f32;
     println!("{{\"B\":{b},\"T\":{t},\"teacher_fwd\":{tt:.4},\"student_step\":{ts:.4},\"total\":{:.4},\"tok_per_s\":{:.0},\"loss\":{loss:.3}}}", tt + ts, (b * t) as f64 / (tt + ts));
     Ok(())

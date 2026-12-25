@@ -174,7 +174,8 @@ impl<'g> Builder<'g> {
             1f32.to_bits(), beta.to_bits(),
         ];
         let wg = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, (nb1 * nb2) as u32];
-        self.plan.push(self.gpu, "matmul", &p, &[a.b, b.b, c.b], wg);
+        let tag = format!("matmul {m}x{n}x{k} b{} a{} b{}", nb1 * nb2, if a.cs == 1 { "N" } else { "T" }, if b.cs == 1 { "N" } else { "T" });
+        self.plan.push_tagged(self.gpu, "matmul", tag, &p, &[a.b, b.b, c.b], wg);
     }
     /// y[n,out] (=|+=) x[n,in] W[out,in]^T
     fn lin(&mut self, x: &Buf, w: &Buf, y: &Buf, n: usize, inp: usize, out: usize, beta: f32) {
@@ -190,7 +191,7 @@ impl<'g> Builder<'g> {
     }
     fn elem(&mut self, op: u32, x: Option<&Buf>, y: &Buf, n: usize, extra: [u32; 2]) {
         let x = x.unwrap_or(&self.dummy).clone();
-        self.plan.push(self.gpu, "elem", &[n as u32, op, extra[0], extra[1]], &[&x, y], grid1(n.div_ceil(256)));
+        self.plan.push_tagged(self.gpu, "elem", format!("elem op{op}"), &[n as u32, op, extra[0], extra[1]], &[&x, y], grid1(n.div_ceil(256)));
     }
     fn copy(&mut self, x: &Buf, y: &Buf) {
         self.elem(2, Some(x), y, x.len.min(y.len), [0, 0]);

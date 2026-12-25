@@ -42,9 +42,10 @@ impl Gpu {
         }))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
+        let ts = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: ts,
             required_limits: limits.clone(),
             ..Default::default()
         }))?;
@@ -117,12 +118,14 @@ impl Gpu {
 }
 
 struct Rec {
+    tag: String,
     pipe: Rc<wgpu::ComputePipeline>,
     uni: [u32; 32],
     bufs: Vec<wgpu::Buffer>,
     wg: [u32; 3],
 }
 struct Op {
+    tag: String,
     pipe: Rc<wgpu::ComputePipeline>,
     bg: wgpu::BindGroup,
     wg: [u32; 3],
@@ -145,9 +148,12 @@ impl Plan {
         Plan { recs: vec![], ops: vec![], _ubo: None }
     }
     pub fn push(&mut self, gpu: &Gpu, kernel: &'static str, params: &[u32], bufs: &[&Buf], wg: [u32; 3]) {
+        self.push_tagged(gpu, kernel, kernel.to_string(), params, bufs, wg)
+    }
+    pub fn push_tagged(&mut self, gpu: &Gpu, kernel: &'static str, tag: String, params: &[u32], bufs: &[&Buf], wg: [u32; 3]) {
         let mut uni = [0u32; 32];
         uni[..params.len()].copy_from_slice(params);
-        self.recs.push(Rec { pipe: gpu.pipe(kernel), uni, bufs: bufs.iter().map(|b| b.buf.clone()).collect(), wg });
+        self.recs.push(Rec { tag, pipe: gpu.pipe(kernel), uni, bufs: bufs.iter().map(|b| b.buf.clone()).collect(), wg });
     }
     pub fn len(&self) -> usize {
         self.recs.len() + self.ops.len()
@@ -180,7 +186,7 @@ impl Plan {
                 entries.push(wgpu::BindGroupEntry { binding: j as u32 + 1, resource: b.as_entire_binding() });
             }
             let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
-            self.ops.push(Op { pipe: r.pipe, bg, wg: r.wg });
+            self.ops.push(Op { tag: r.tag, pipe: r.pipe, bg, wg: r.wg });
         }
         self._ubo = Some(ubo);
     }
@@ -195,5 +201,44 @@ impl Plan {
             }
         }
         gpu.queue.submit([enc.finish()]);
+    }
+    /// Run once with a timestamp around every dispatch; returns (tag, seconds) per dispatch.
+    pub fn profile(&self, gpu: &Gpu) -> Option<Vec<(String, f64)>> {
+        if !gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let mut out = vec![];
+        for chunk in self.ops.chunks(1024) {
+            let n = (chunk.len() * 2) as u32;
+            let qs = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: n });
+            let mk = |usage| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n as u64 * 8, usage, mapped_at_creation: false });
+            let resolve = mk(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            let read = mk(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            for (i, op) in chunk.iter().enumerate() {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &qs,
+                        beginning_of_pass_write_index: Some(2 * i as u32),
+                        end_of_pass_write_index: Some(2 * i as u32 + 1),
+                    }),
+                });
+                pass.set_pipeline(&op.pipe);
+                pass.set_bind_group(0, &op.bg, &[]);
+                pass.dispatch_workgroups(op.wg[0], op.wg[1], op.wg[2]);
+            }
+            enc.resolve_query_set(&qs, 0..n, &resolve, 0);
+            enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, n as u64 * 8);
+            gpu.queue.submit([enc.finish()]);
+            read.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+            gpu.sync();
+            let t: Vec<u64> = bytemuck::cast_slice::<u8, u64>(&read.get_mapped_range(..).unwrap()).to_vec();
+            let period = gpu.queue.get_timestamp_period() as f64 * 1e-9;
+            for (i, op) in chunk.iter().enumerate() {
+                out.push((op.tag.clone(), t[2 * i + 1].saturating_sub(t[2 * i]) as f64 * period));
+            }
+        }
+        Some(out)
     }
 }
