@@ -59,6 +59,6 @@ if __name__=='__main__':
     ap.add_argument('--mats',default='f32'); ap.add_argument('--emb',default='f32')
     a=ap.parse_args(); cfg=json.load(open(a.src+'/config.json'))
     st=load_file(a.src+'/model.safetensors')
-    if a.ckpt: st.update({k:v for k,v in torch.load(a.ckpt).items() if k in st})
+    if a.ckpt: st.update({k:v for k,v in torch.load(a.ckpt,map_location='cpu').items() if k in st})
     sch=[int(x) for x in a.schedule.split(',')] if a.schedule else list(range(cfg['loops']))
     export(st,cfg,sch,a.out,a.mats,a.emb)
