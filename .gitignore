@@ -1,0 +1,6 @@
+/target
+/models
+__pycache__/
+/training/runs
+*.log
+/training/base
