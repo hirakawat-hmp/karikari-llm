@@ -1,9 +1,7 @@
-mod gpu;
-mod model;
 
 use anyhow::{Context, Result};
-use gpu::{Buf, Gpu};
-use model::{emb_csr, Adam, Builder, Cfg, Model, Weights};
+use karikari_train::gpu::{self, Buf, Gpu};
+use karikari_train::model::{emb_csr, Adam, Builder, Cfg, Model, Weights};
 use safetensors::SafeTensors;
 use std::time::Instant;
 
@@ -174,9 +172,15 @@ fn bench(meguru: &str, b: usize, t: usize, sloops: usize, steps: usize) -> Resul
         println!("{name}: min {:.4}s median {:.4}s", v[0], v[v.len() / 2]);
         v[v.len() / 2]
     };
-    let mk = |f: &dyn Fn(&mut Builder)| { let mut bd = Builder::new(&gpu); f(&mut bd); let mut p = bd.plan; println!("  {} dispatches", p.len()); p.finish(&gpu); p };
+    let all_mms = std::cell::RefCell::new(vec![]);
+    let mk = |f: &dyn Fn(&mut Builder)| { let mut bd = Builder::new(&gpu); f(&mut bd); all_mms.borrow_mut().extend(bd.mms.iter().copied()); let mut p = bd.plan; println!("  {} dispatches", p.len()); if std::env::var("MM_DUMP_ONLY").is_err() { p.finish(&gpu); } p };
     let tplan = mk(&|bd| teacher.record_forward(bd));
     let splan = mk(&|bd| { student.record_forward(bd); student.record_backward(bd, &teacher.logits, &losses, &grads, &csr, nu); adam.record(bd, &student.w, &grads); });
+    if let Ok(path) = std::env::var("MM_DUMP") {
+        std::fs::write(&path, serde_json::to_string(&*all_mms.borrow())?)?;
+        println!("wrote {} matmul calls to {path}", all_mms.borrow().len());
+        if std::env::var("MM_DUMP_ONLY").is_ok() { return Ok(()); }
+    }
     let tt = time("teacher fwd", &tplan, &mut None);
     let ts = time("student fwd+bwd+adamw", &splan, &mut Some(&mut adam));
     for (name, plan) in [("teacher", &tplan), ("student", &splan)] {

@@ -1,5 +1,6 @@
 //! Meguru looped transformer: forward, backward and AdamW, recorded as one GPU plan per step.
 use crate::gpu::{grid1, Buf, Gpu, Plan};
+use crate::matmul::{self, Layout, Mm};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -146,36 +147,26 @@ impl<'a> V<'a> {
         self.s2 = s2;
         self
     }
-    fn at(mut self, off: usize) -> Self {
-        self.off = off;
-        self
-    }
 }
 
 pub struct Builder<'g> {
     pub gpu: &'g Gpu,
     pub plan: Plan,
+    pub mms: Vec<Mm>,
     dummy: Buf,
     dummy2: Buf,
 }
 
 impl<'g> Builder<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
-        Builder { gpu, plan: Plan::new(), dummy: gpu.alloc(4), dummy2: gpu.alloc(4) }
+        Builder { gpu, plan: Plan::new(), mms: vec![], dummy: gpu.alloc(4), dummy2: gpu.alloc(4) }
     }
     #[allow(clippy::too_many_arguments)]
     fn mm(&mut self, m: usize, n: usize, k: usize, nb1: usize, nb2: usize, a: V, b: V, c: V, beta: f32) {
-        let u = |x: usize| x as u32;
-        let p = [
-            u(m), u(n), u(k), u(nb2),
-            u(a.off), u(a.rs), u(a.cs), u(a.s1), u(a.s2),
-            u(b.off), u(b.rs), u(b.cs), u(b.s1), u(b.s2),
-            u(c.off), u(c.rs), u(c.cs), u(c.s1), u(c.s2),
-            1f32.to_bits(), beta.to_bits(),
-        ];
-        let wg = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, (nb1 * nb2) as u32];
-        let tag = format!("matmul {m}x{n}x{k} b{} a{} b{}", nb1 * nb2, if a.cs == 1 { "N" } else { "T" }, if b.cs == 1 { "N" } else { "T" });
-        self.plan.push_tagged(self.gpu, "matmul", tag, &p, &[a.b, b.b, c.b], wg);
+        let l = |v: &V| Layout { off: v.off, rs: v.rs, cs: v.cs, s1: v.s1, s2: v.s2 };
+        let mm = Mm { m, n, k, nb1, nb2, a: l(&a), b: l(&b), c: l(&c), beta };
+        self.mms.push(mm);
+        matmul::record(self.gpu, &mut self.plan, &mm, a.b, b.b, c.b);
     }
     /// y[n,out] (=|+=) x[n,in] W[out,in]^T
     fn lin(&mut self, x: &Buf, w: &Buf, y: &Buf, n: usize, inp: usize, out: usize, beta: f32) {

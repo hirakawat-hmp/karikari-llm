@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Gpu {
+    pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
@@ -17,21 +18,6 @@ pub struct Buf {
 }
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
-fn kernel_src(name: &str) -> &'static str {
-    match name {
-        "matmul" => include_str!("shaders/matmul.wgsl"),
-        "rmsnorm_fwd" => include_str!("shaders/rmsnorm_fwd.wgsl"),
-        "rmsnorm_bwd" => include_str!("shaders/rmsnorm_bwd.wgsl"),
-        "colsum" => include_str!("shaders/colsum.wgsl"),
-        "rope_split" => include_str!("shaders/rope_split.wgsl"),
-        "softmax" => include_str!("shaders/softmax.wgsl"),
-        "elem" => include_str!("shaders/elem.wgsl"),
-        "embed" => include_str!("shaders/embed.wgsl"),
-        "kl" => include_str!("shaders/kl.wgsl"),
-        "adamw" => include_str!("shaders/adamw.wgsl"),
-        _ => panic!("unknown kernel {name}"),
-    }
-}
 
 impl Gpu {
     pub fn new() -> anyhow::Result<Self> {
@@ -43,20 +29,32 @@ impl Gpu {
         let info = adapter.get_info();
         let limits = adapter.limits();
         let ts = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        let want = crate::matmul::features() & adapter.features();
+        // SAFETY: experimental wgpu features are only requested when the matmul module asks for them.
+        let experimental = if want.intersects(wgpu::Features::all_experimental_mask()) {
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: ts,
+            required_features: ts | want,
+            experimental_features: experimental,
             required_limits: limits.clone(),
             ..Default::default()
         }))?;
-        Ok(Gpu { device, queue, info, pipes: Default::default(), ubo_align: limits.min_uniform_buffer_offset_alignment as u64 })
+        Ok(Gpu { adapter, device, queue, info, pipes: Default::default(), ubo_align: limits.min_uniform_buffer_offset_alignment as u64 })
     }
 
     pub fn pipe(&self, name: &'static str) -> Rc<wgpu::ComputePipeline> {
+        self.pipe_src(name, crate::kernels::src(name))
+    }
+    /// Pipeline for WGSL `body` (prefixed with the shared uniform header), cached by name.
+    pub fn pipe_src(&self, name: &'static str, body: &str) -> Rc<wgpu::ComputePipeline> {
         if let Some(p) = self.pipes.borrow().get(name) {
             return p.clone();
         }
-        let src = format!("{COMMON}\n{}", kernel_src(name));
+        let src = format!("{COMMON}\n{body}");
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -151,9 +149,16 @@ impl Plan {
         self.push_tagged(gpu, kernel, kernel.to_string(), params, bufs, wg)
     }
     pub fn push_tagged(&mut self, gpu: &Gpu, kernel: &'static str, tag: String, params: &[u32], bufs: &[&Buf], wg: [u32; 3]) {
+        self.push_pipe(gpu.pipe(kernel), tag, params, bufs, wg)
+    }
+    /// Push a dispatch of a kernel whose WGSL body the caller supplies (see `Gpu::pipe_src`).
+    pub fn push_src(&mut self, gpu: &Gpu, kernel: &'static str, body: &str, tag: String, params: &[u32], bufs: &[&Buf], wg: [u32; 3]) {
+        self.push_pipe(gpu.pipe_src(kernel, body), tag, params, bufs, wg)
+    }
+    fn push_pipe(&mut self, pipe: Rc<wgpu::ComputePipeline>, tag: String, params: &[u32], bufs: &[&Buf], wg: [u32; 3]) {
         let mut uni = [0u32; 32];
         uni[..params.len()].copy_from_slice(params);
-        self.recs.push(Rec { tag, pipe: gpu.pipe(kernel), uni, bufs: bufs.iter().map(|b| b.buf.clone()).collect(), wg });
+        self.recs.push(Rec { tag, pipe, uni, bufs: bufs.iter().map(|b| b.buf.clone()).collect(), wg });
     }
     pub fn len(&self) -> usize {
         self.recs.len() + self.ops.len()
