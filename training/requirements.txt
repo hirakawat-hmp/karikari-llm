@@ -1,0 +1,5 @@
+torch>=2.6
+safetensors
+tokenizers<1
+numpy
+onnxruntime
